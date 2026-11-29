@@ -467,3 +467,80 @@ def test_publish_to_non_main_branch_keeps_cache(clock):
     assert c.list("priompt://acme/") == before_list
     assert c._stub.get_calls == 1
     assert c._stub.list_calls == 1
+
+
+def test_publish_prevents_in_flight_get_from_repopulating_stale_cache(clock):
+    """An in-flight get() that started before publish() must not write its
+    pre-publish response into the cache after publish() invalidates it."""
+    read_started = threading.Event()
+    allow_read_finish = threading.Event()
+
+    class BlockingGetStub(FakeStub):
+        def GetPrompt(self, req, metadata=None):
+            resp = super().GetPrompt(req, metadata=metadata)
+            if self.get_calls == 1:
+                read_started.set()
+                assert allow_read_finish.wait(5)
+            return resp
+
+    c = PromptClient("localhost:1", cache_ttl=10)
+    c._stub = BlockingGetStub()
+    uri = "priompt://acme/onboarding/welcome"
+    stale_result = []
+
+    t = threading.Thread(target=lambda: stale_result.append(c.get(uri)))
+    t.start()
+    assert read_started.wait(5)
+
+    c.publish(uri, "Hi {name}!")
+    allow_read_finish.set()
+    t.join(5)
+    assert not t.is_alive()
+    assert stale_result == [f"get:{uri}::1"]
+
+    # Next read must refetch from the server instead of serving stale data.
+    fresh = c.get(uri)
+    assert fresh == f"get:{uri}::2"
+    assert c._stub.get_calls == 2
+    # Subsequent reads populate and hit the cache normally.
+    assert c.get(uri) == fresh
+    assert c._stub.get_calls == 2
+
+
+def test_publish_prevents_in_flight_list_from_repopulating_stale_cache(clock):
+    """An in-flight list() that started before publish() must not write its
+    pre-publish entries into the cache after publish() invalidates it."""
+    read_started = threading.Event()
+    allow_read_finish = threading.Event()
+
+    class BlockingListStub(FakeStub):
+        def ListPrompts(self, req, metadata=None):
+            resp = super().ListPrompts(req, metadata=metadata)
+            if self.list_calls == 1:
+                read_started.set()
+                assert allow_read_finish.wait(5)
+            return resp
+
+    c = PromptClient("localhost:1", cache_ttl=10)
+    c._stub = BlockingListStub()
+    prefix = "priompt://acme/"
+    uri = "priompt://acme/onboarding/welcome"
+    stale_result = []
+
+    t = threading.Thread(target=lambda: stale_result.append(c.list(prefix)))
+    t.start()
+    assert read_started.wait(5)
+
+    c.publish(uri, "Hi {name}!")
+    allow_read_finish.set()
+    t.join(5)
+    assert not t.is_alive()
+    assert stale_result == [f"list:{prefix}:1"]
+
+    # Next list() must refetch instead of serving the pre-publish snapshot.
+    fresh = c.list(prefix)
+    assert fresh == f"list:{prefix}:2"
+    assert c._stub.list_calls == 2
+    # Subsequent list() calls hit the cache normally.
+    assert c.list(prefix) == fresh
+    assert c._stub.list_calls == 2
