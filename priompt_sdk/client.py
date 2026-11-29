@@ -106,6 +106,8 @@ class PromptClient:
         # valid; TTL is the staleness bound (a change shows up within cache_ttl s).
         self._cache_ttl = cache_ttl
         self._cache = {}
+        self._cache_lock = threading.Lock()
+        self._cache_gen = 0
         self._nats_url = nats_url  # e.g. "nats://your-company.prompts.io:4222"
 
     def get(self, uri, ref=""):
@@ -118,15 +120,21 @@ class PromptClient:
             return self._stub.GetPrompt(
                 prompt_pb2.GetPromptRequest(uri=uri, ref=ref), metadata=self._md
             )
+        gen = 0
         if self._cache_ttl:
-            hit = self._cache.get(uri)
-            if hit and hit[1] > time.monotonic():
-                return hit[0]
+            with self._cache_lock:
+                hit = self._cache.get(uri)
+                if hit and hit[1] > time.monotonic():
+                    return hit[0]
+                gen = self._cache_gen
         resp = self._stub.GetPrompt(
             prompt_pb2.GetPromptRequest(uri=uri), metadata=self._md
         )
         if self._cache_ttl:
-            self._cache[uri] = (resp, time.monotonic() + self._cache_ttl)
+            with self._cache_lock:
+                # Skip caching if an invalidation raced with this in-flight read.
+                if self._cache_gen == gen:
+                    self._cache[uri] = (resp, time.monotonic() + self._cache_ttl)
         return resp
 
     def list(self, prefix=""):
@@ -139,15 +147,21 @@ class PromptClient:
         newly published prompt under `prefix` won't appear yet.
         """
         key = ("list", prefix)
+        gen = 0
         if self._cache_ttl:
-            hit = self._cache.get(key)
-            if hit and hit[1] > time.monotonic():
-                return hit[0]
+            with self._cache_lock:
+                hit = self._cache.get(key)
+                if hit and hit[1] > time.monotonic():
+                    return hit[0]
+                gen = self._cache_gen
         entries = self._stub.ListPrompts(
             prompt_pb2.ListPromptsRequest(prefix=prefix), metadata=self._md
         ).entries
         if self._cache_ttl:
-            self._cache[key] = (entries, time.monotonic() + self._cache_ttl)
+            with self._cache_lock:
+                # Skip caching if an invalidation raced with this in-flight read.
+                if self._cache_gen == gen:
+                    self._cache[key] = (entries, time.monotonic() + self._cache_ttl)
         return entries
 
     def diff(self, uri, new_template):
@@ -183,9 +197,14 @@ class PromptClient:
         # Unpinned get() and list() only serve the "main" HEAD, so non-main
         # branch publishes leave the local cache intact.
         if self._cache_ttl and branch in ("", "main"):
-            self._cache.pop(uri, None)
-            for key in list(self._cache):
-                if isinstance(key, tuple) and key[0] == "list" and uri.startswith(key[1]):
+            with self._cache_lock:
+                self._cache_gen += 1
+                self._cache.pop(uri, None)
+                for key in [
+                    k
+                    for k in self._cache
+                    if isinstance(k, tuple) and k[0] == "list" and uri.startswith(k[1])
+                ]:
                     self._cache.pop(key, None)
         return resp
 
@@ -253,7 +272,9 @@ class PromptClient:
                     # Only an accepted change refreshes the cache; a held one
                     # keeps serving the cached version until cache_ttl expires.
                     if accept and self._cache_ttl:
-                        self._cache.pop(uri, None)  # drop stale cache
+                        with self._cache_lock:
+                            self._cache_gen += 1
+                            self._cache.pop(uri, None)  # drop stale cache
                         self.get(uri)  # refetch now so the next get() is warm
                     on_change(version, classification)
 
