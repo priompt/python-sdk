@@ -2,6 +2,7 @@
 
 import logging
 import os
+import re
 import threading
 import time
 from urllib.parse import urlparse
@@ -14,6 +15,16 @@ from priompt_sdk.v1 import prompt_pb2, prompt_pb2_grpc
 _TOKEN_SAFE = frozenset(
     b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"
 )
+_SLOT_RE = re.compile(r"\{\{|\}\}|\{([A-Za-z0-9_]+)\}")
+
+
+def _derive_slots(template):
+    """Extract {slot} names in first-seen order, skipping escaped {{ / }}."""
+    return list(
+        dict.fromkeys(
+            m.group(1) for m in _SLOT_RE.finditer(template) if m.group(1) is not None
+        )
+    )
 
 
 def _subject(uri):
@@ -95,6 +106,8 @@ class PromptClient:
         # valid; TTL is the staleness bound (a change shows up within cache_ttl s).
         self._cache_ttl = cache_ttl
         self._cache = {}
+        self._cache_lock = threading.Lock()
+        self._cache_gen = 0
         self._nats_url = nats_url  # e.g. "nats://your-company.prompts.io:4222"
 
     def get(self, uri, ref=""):
@@ -107,15 +120,21 @@ class PromptClient:
             return self._stub.GetPrompt(
                 prompt_pb2.GetPromptRequest(uri=uri, ref=ref), metadata=self._md
             )
+        gen = 0
         if self._cache_ttl:
-            hit = self._cache.get(uri)
-            if hit and hit[1] > time.monotonic():
-                return hit[0]
+            with self._cache_lock:
+                hit = self._cache.get(uri)
+                if hit and hit[1] > time.monotonic():
+                    return hit[0]
+                gen = self._cache_gen
         resp = self._stub.GetPrompt(
             prompt_pb2.GetPromptRequest(uri=uri), metadata=self._md
         )
         if self._cache_ttl:
-            self._cache[uri] = (resp, time.monotonic() + self._cache_ttl)
+            with self._cache_lock:
+                # Skip caching if an invalidation raced with this in-flight read.
+                if self._cache_gen == gen:
+                    self._cache[uri] = (resp, time.monotonic() + self._cache_ttl)
         return resp
 
     def list(self, prefix=""):
@@ -128,15 +147,21 @@ class PromptClient:
         newly published prompt under `prefix` won't appear yet.
         """
         key = ("list", prefix)
+        gen = 0
         if self._cache_ttl:
-            hit = self._cache.get(key)
-            if hit and hit[1] > time.monotonic():
-                return hit[0]
+            with self._cache_lock:
+                hit = self._cache.get(key)
+                if hit and hit[1] > time.monotonic():
+                    return hit[0]
+                gen = self._cache_gen
         entries = self._stub.ListPrompts(
             prompt_pb2.ListPromptsRequest(prefix=prefix), metadata=self._md
         ).entries
         if self._cache_ttl:
-            self._cache[key] = (entries, time.monotonic() + self._cache_ttl)
+            with self._cache_lock:
+                # Skip caching if an invalidation raced with this in-flight read.
+                if self._cache_gen == gen:
+                    self._cache[key] = (entries, time.monotonic() + self._cache_ttl)
         return entries
 
     def diff(self, uri, new_template):
@@ -148,6 +173,40 @@ class PromptClient:
             prompt_pb2.DiffPromptRequest(uri=uri, new_template=new_template),
             metadata=self._md,
         )
+
+    def publish(self, uri, template, slots=None, message="", branch=""):
+        """Validate and store a new prompt version on the server. Returns the
+        PublishPromptResponse (with `version_hash`).
+
+        When `slots` is None, placeholder names are derived from `template` in
+        first-seen order (skipping escaped `{{` / `}}`). Pass `branch` to write
+        to a non-default branch instead of `"main"`.
+        """
+        if slots is None:
+            slots = _derive_slots(template)
+        resp = self._stub.PublishPrompt(
+            prompt_pb2.PublishPromptRequest(
+                uri=uri,
+                template=template,
+                slots=slots,
+                message=message,
+                branch=branch,
+            ),
+            metadata=self._md,
+        )
+        # Unpinned get() and list() only serve the "main" HEAD, so non-main
+        # branch publishes leave the local cache intact.
+        if self._cache_ttl and branch in ("", "main"):
+            with self._cache_lock:
+                self._cache_gen += 1
+                self._cache.pop(uri, None)
+                for key in [
+                    k
+                    for k in self._cache
+                    if isinstance(k, tuple) and k[0] == "list" and uri.startswith(k[1])
+                ]:
+                    self._cache.pop(key, None)
+        return resp
 
     def subscribe(self, uri, on_change, reload=None):
         """Register as a subscriber: call on_change(version_hash, classification)
@@ -213,7 +272,9 @@ class PromptClient:
                     # Only an accepted change refreshes the cache; a held one
                     # keeps serving the cached version until cache_ttl expires.
                     if accept and self._cache_ttl:
-                        self._cache.pop(uri, None)  # drop stale cache
+                        with self._cache_lock:
+                            self._cache_gen += 1
+                            self._cache.pop(uri, None)  # drop stale cache
                         self.get(uri)  # refetch now so the next get() is warm
                     on_change(version, classification)
 
