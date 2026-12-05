@@ -544,3 +544,72 @@ def test_publish_prevents_in_flight_list_from_repopulating_stale_cache(clock):
     # Subsequent list() calls hit the cache normally.
     assert c.list(prefix) == fresh
     assert c._stub.list_calls == 2
+
+
+# --- cache eviction: expired cleanup and bounded LRU size -----------------
+
+
+def test_expired_get_and_list_entries_are_evicted(clock):
+    c = make_client(cache_ttl=1)
+    for i in range(200):
+        c.get(f"priompt://acme/p{i}")
+        clock.advance(2)
+    # Every previous entry expired; only the latest remains.
+    assert len(c._cache) == 1
+
+    # Expired list() entries are also evicted as new prefixes arrive.
+    for i in range(50):
+        c.list(f"priompt://acme/ns{i}/")
+        clock.advance(2)
+    assert len(c._cache) == 1
+
+
+def test_expired_entry_deleted_on_lookup_even_if_rpc_fails(clock):
+    class FailingOnSecondStub(FakeStub):
+        def GetPrompt(self, req, metadata=None):
+            if self.get_calls >= 1:
+                raise RuntimeError("transient error")
+            return super().GetPrompt(req, metadata=metadata)
+
+    c = PromptClient("localhost:1", cache_ttl=5)
+    c._stub = FailingOnSecondStub()
+    c.get("priompt://acme/p1")
+    assert "priompt://acme/p1" in c._cache
+
+    clock.advance(10)
+    with pytest.raises(RuntimeError, match="transient error"):
+        c.get("priompt://acme/p1")
+    # Lookup removed the stale entry before the RPC failed.
+    assert "priompt://acme/p1" not in c._cache
+
+
+def test_cache_max_entries_evicts_least_recently_used(clock):
+    c = PromptClient("localhost:1", cache_ttl=60, cache_max_entries=3)
+    c._stub = FakeStub()
+
+    a = c.get("priompt://acme/a")
+    b = c.get("priompt://acme/b")
+    c_val = c.get("priompt://acme/c")
+    assert len(c._cache) == 3
+
+    # Touch "a" so "b" becomes least recently used.
+    assert c.get("priompt://acme/a") == a
+    d = c.get("priompt://acme/d")
+
+    assert len(c._cache) == 3
+    assert "priompt://acme/b" not in c._cache
+    assert c.get("priompt://acme/a") == a
+    assert c.get("priompt://acme/c") == c_val
+    assert c.get("priompt://acme/d") == d
+    assert c._stub.get_calls == 4
+
+    # Re-reading evicted "b" hits the server again.
+    assert c.get("priompt://acme/b") != b
+    assert c._stub.get_calls == 5
+
+
+def test_cache_max_entries_rejects_non_positive():
+    with pytest.raises(ValueError, match="cache_max_entries"):
+        PromptClient("localhost:1", cache_ttl=10, cache_max_entries=0)
+    with pytest.raises(ValueError, match="cache_max_entries"):
+        PromptClient("localhost:1", cache_ttl=10, cache_max_entries=-5)

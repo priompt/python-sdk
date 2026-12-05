@@ -1,5 +1,6 @@
 """Priompt Python adapter. Works with LangChain, LangGraph, or raw Python."""
 
+from collections import OrderedDict
 import logging
 import os
 import re
@@ -62,6 +63,7 @@ class PromptClient:
         client_cert=None,
         client_key=None,
         cache_ttl=0,
+        cache_max_entries=1024,
         nats_url=None,
         url=None,
     ):
@@ -104,11 +106,48 @@ class PromptClient:
         # Keys: a bare uri for get(); ("list", prefix) for list() so the two never
         # collide. The server only returns validated prompts, so anything cached is
         # valid; TTL is the staleness bound (a change shows up within cache_ttl s).
+        if cache_max_entries is not None and cache_max_entries <= 0:
+            raise ValueError("cache_max_entries must be positive or None")
         self._cache_ttl = cache_ttl
-        self._cache = {}
+        self._cache_max_entries = cache_max_entries
+        self._cache = OrderedDict()
         self._cache_lock = threading.Lock()
         self._cache_gen = 0
         self._nats_url = nats_url  # e.g. "nats://your-company.prompts.io:4222"
+
+    def _cache_get(self, key):
+        """Return (found, value, gen). Deletes expired entries on lookup."""
+        with self._cache_lock:
+            hit = self._cache.get(key)
+            if hit is not None:
+                if hit[1] > time.monotonic():
+                    self._cache.move_to_end(key)
+                    return True, hit[0], self._cache_gen
+                self._cache.pop(key, None)
+            return False, None, self._cache_gen
+
+    def _cache_set(self, key, value, gen):
+        """Insert a cached entry if no invalidation raced, pruning expired and LRU entries."""
+        now = time.monotonic()
+        with self._cache_lock:
+            # Skip caching if an invalidation raced with this in-flight read.
+            if self._cache_gen != gen:
+                return
+            # Evict expired entries at the oldest end of the LRU order.
+            while self._cache:
+                oldest_key, (_, oldest_expiry) = next(iter(self._cache.items()))
+                if oldest_expiry > now:
+                    break
+                self._cache.pop(oldest_key, None)
+            self._cache[key] = (value, now + self._cache_ttl)
+            self._cache.move_to_end(key)
+            if self._cache_max_entries is not None and len(self._cache) > self._cache_max_entries:
+                # Drop any remaining expired entries before evicting live LRU entries.
+                expired = [k for k, (_, exp) in self._cache.items() if exp <= now]
+                for k in expired:
+                    self._cache.pop(k, None)
+                while len(self._cache) > self._cache_max_entries:
+                    self._cache.popitem(last=False)
 
     def get(self, uri, ref=""):
         """Fetch a prompt by priompt:// URI. Returns the GetPromptResponse.
@@ -122,19 +161,14 @@ class PromptClient:
             )
         gen = 0
         if self._cache_ttl:
-            with self._cache_lock:
-                hit = self._cache.get(uri)
-                if hit and hit[1] > time.monotonic():
-                    return hit[0]
-                gen = self._cache_gen
+            found, cached, gen = self._cache_get(uri)
+            if found:
+                return cached
         resp = self._stub.GetPrompt(
             prompt_pb2.GetPromptRequest(uri=uri), metadata=self._md
         )
         if self._cache_ttl:
-            with self._cache_lock:
-                # Skip caching if an invalidation raced with this in-flight read.
-                if self._cache_gen == gen:
-                    self._cache[uri] = (resp, time.monotonic() + self._cache_ttl)
+            self._cache_set(uri, resp, gen)
         return resp
 
     def list(self, prefix=""):
@@ -149,19 +183,14 @@ class PromptClient:
         key = ("list", prefix)
         gen = 0
         if self._cache_ttl:
-            with self._cache_lock:
-                hit = self._cache.get(key)
-                if hit and hit[1] > time.monotonic():
-                    return hit[0]
-                gen = self._cache_gen
+            found, cached, gen = self._cache_get(key)
+            if found:
+                return cached
         entries = self._stub.ListPrompts(
             prompt_pb2.ListPromptsRequest(prefix=prefix), metadata=self._md
         ).entries
         if self._cache_ttl:
-            with self._cache_lock:
-                # Skip caching if an invalidation raced with this in-flight read.
-                if self._cache_gen == gen:
-                    self._cache[key] = (entries, time.monotonic() + self._cache_ttl)
+            self._cache_set(key, entries, gen)
         return entries
 
     def diff(self, uri, new_template):
