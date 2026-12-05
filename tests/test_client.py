@@ -7,6 +7,7 @@ wrong thing" traps: a pinned read served from the HEAD cache, a get()/list()
 key collision, a value handed back after its TTL expired.
 """
 
+import logging
 import threading
 
 import pytest
@@ -262,6 +263,48 @@ def test_reload_policy_can_be_a_function(clock, fake_nats):
     assert c.get("priompt://x") == before
     fake_nats("v3", "")
     assert c.get("priompt://x") != before
+
+
+def test_failed_reload_policy_still_notifies(clock, fake_nats, caplog):
+    c = make_subscriber()
+    uri = "priompt://x"
+    before = c.get(uri)
+    seen = []
+
+    def failing_policy(version, classification):
+        raise ValueError("policy failed")
+
+    c.subscribe(uri, lambda v, cls: seen.append((v, cls)), reload=failing_policy)
+    fake_nats("v2", "minor edit")
+
+    assert seen == [("v2", "minor edit")]
+    assert c.get(uri) == before
+    assert c._stub.get_calls == 1
+    warning = ("priompt_sdk", logging.WARNING, f"priompt reload {uri}: policy failed")
+    assert warning in caplog.record_tuples
+
+
+def test_failed_reload_refetch_still_notifies(clock, fake_nats, caplog):
+    class FailOnceStub(FakeStub):
+        def GetPrompt(self, req, metadata=None):
+            fresh = super().GetPrompt(req, metadata=metadata)
+            if self.get_calls == 2:
+                raise OSError("refetch failed")
+            return fresh
+
+    c = make_subscriber()
+    c._stub = FailOnceStub()
+    uri = "priompt://x"
+    c.get(uri)
+    seen = []
+    c.subscribe(uri, lambda v, cls: seen.append((v, cls)), reload={"minor edit"})
+    fake_nats("v2", "minor edit")
+
+    assert seen == [("v2", "minor edit")]
+    assert c._stub.get_calls == 2
+    warning = ("priompt_sdk", logging.WARNING, f"priompt reload {uri}: refetch failed")
+    assert warning in caplog.record_tuples
+    assert c.get(uri) == f"get:{uri}::3"
 
 
 # --- stress: lock-free cache under concurrent readers ---------------------

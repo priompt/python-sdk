@@ -247,10 +247,11 @@ class PromptClient:
 
         `reload` is the reload policy for the client cache: a set of verdicts,
         e.g. {"minor edit", "localized tweak", "new"}, or a function
-        (version_hash, classification) -> bool. A change it accepts is fetched
-        into the cache before on_change runs, so get() returns it at once. Any
-        other change is held: get() keeps returning the cached version until
-        cache_ttl expires. The default (None) holds every change.
+        (version_hash, classification) -> bool. With caching enabled, the
+        client tries to refresh accepted changes before on_change runs. A held
+        change keeps the cached version until cache_ttl expires. The default
+        (None) holds every change. If the policy or refresh raises, the client
+        logs a warning and still calls on_change.
 
         Requires `pip install nats-py` and nats_url set on the client. Raises
         ConnectionError if the broker can't be reached or refuses the
@@ -294,17 +295,18 @@ class PromptClient:
                         classification = ev.get("classification", "")
                     except (ValueError, AttributeError):
                         version, classification = msg.data.decode(), ""  # pre-0.7 bare-hash body
-                    if callable(reload):
-                        accept = reload(version, classification)
-                    else:
-                        accept = classification in (reload or ())
-                    # Only an accepted change refreshes the cache; a held one
-                    # keeps serving the cached version until cache_ttl expires.
-                    if accept and self._cache_ttl:
-                        with self._cache_lock:
-                            self._cache_gen += 1
-                            self._cache.pop(uri, None)  # drop stale cache
-                        self.get(uri)  # refetch now so the next get() is warm
+                    try:
+                        if callable(reload):
+                            accept = reload(version, classification)
+                        else:
+                            accept = classification in (reload or ())
+                        if accept and self._cache_ttl:
+                            with self._cache_lock:
+                                self._cache_gen += 1
+                                self._cache.pop(uri, None)
+                            await asyncio.to_thread(self.get, uri)
+                    except Exception as e:
+                        log.warning("priompt reload %s: %s", uri, e)
                     on_change(version, classification)
 
                 await nc.subscribe(subject, cb=handler)

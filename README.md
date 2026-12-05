@@ -143,12 +143,15 @@ def on_change(version, classification):
     else:
         alert_a_human(version)      # structural, or unclassified — hold it
 
-# reload= is the same policy for the client cache: an accepted change is fetched
-# into the cache before on_change runs; a held one is not, so get() keeps
-# returning the old version until cache_ttl expires. Default: hold everything.
+# reload= applies the same policy to the client cache. The client tries to
+# refresh accepted changes before on_change runs. Held changes keep the cached
+# version until cache_ttl expires. The default policy holds every change.
 client.subscribe("priompt://acme/support/agent", on_change,
                  reload=AUTO_RELOAD)                          # needs the [nats] extra
 ```
+
+If the reload policy or automatic refresh fails, the client logs a warning and
+still calls `on_change`.
 
 **The verdict measures spread, not risk.** A one-line edit turning *"offer a
 refund when reasonable"* into *"never offer a refund"* reads as a `localized
