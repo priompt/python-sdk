@@ -6,7 +6,7 @@ import os
 import re
 import threading
 import time
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse, urlunparse
 
 import grpc
 
@@ -53,6 +53,23 @@ def _parse_url(raw):
     return host, u.username
 
 
+def _parse_nats_url(raw):
+    """Strip userinfo from a NATS URL and return (clean_url, url_token).
+
+    A NATS token embedded in URL userinfo (nats://<token>@host:port) is
+    extracted and removed so it is passed via token= rather than left in the
+    URL or echoed in error messages.
+    """
+    u = urlparse(raw)
+    url_token = unquote(u.username) if u.username else None
+    if u.hostname is None:
+        return raw, url_token
+    host = f"[{u.hostname}]" if ":" in u.hostname else u.hostname
+    netloc = f"{host}:{u.port}" if u.port is not None else host
+    clean = urlunparse((u.scheme, netloc, u.path, u.params, u.query, u.fragment))
+    return clean, url_token
+
+
 class PromptClient:
     def __init__(
         self,
@@ -66,6 +83,7 @@ class PromptClient:
         cache_max_entries=1024,
         nats_url=None,
         url=None,
+        nats_token=None,
     ):
         # One connection string covers local/self-host/cloud: pass url= or set
         # PRIOMPT_URL (priompt://<token>@host:port). An explicit host= wins.
@@ -101,6 +119,7 @@ class PromptClient:
         else:
             self._chan = grpc.insecure_channel(host)
         self._stub = prompt_pb2_grpc.PromptServiceStub(self._chan)
+        self._token = token
         self._md = [("authorization", f"Bearer {token}")] if token else None
         # L1 (local) cache: key -> (value, expiry). cache_ttl=0 disables it.
         # Keys: a bare uri for get(); ("list", prefix) for list() so the two never
@@ -113,7 +132,8 @@ class PromptClient:
         self._cache = OrderedDict()
         self._cache_lock = threading.Lock()
         self._cache_gen = 0
-        self._nats_url = nats_url  # e.g. "nats://your-company.prompts.io:4222"
+        self._nats_url = nats_url or os.environ.get("PRIOMPT_NATS_URL") or None
+        self._nats_token = nats_token or None
 
     def _cache_get(self, key):
         """Return (found, value, gen). Deletes expired entries on lookup."""
@@ -252,17 +272,22 @@ class PromptClient:
         other change is held: get() keeps returning the cached version until
         cache_ttl expires. The default (None) holds every change.
 
-        Requires `pip install nats-py` and nats_url set on the client. Raises
+        Requires `pip install nats-py` and nats_url (or PRIOMPT_NATS_URL) set
+        on the client. The broker token resolves in order: nats_token=, then
+        userinfo in nats_url, then the client's API token. Raises
         ConnectionError if the broker can't be reached or refuses the
         connection, e.g. a wrong NATS token ('Authorization Violation').
         """
         if not self._nats_url:
-            raise ValueError("set nats_url on PromptClient to subscribe")
+            raise ValueError("set nats_url or PRIOMPT_NATS_URL on PromptClient to subscribe")
 
         import asyncio
         import json
 
         import nats
+
+        clean_url, url_token = _parse_nats_url(self._nats_url)
+        nats_token = self._nats_token or url_token or self._token
 
         subject = _subject(uri)
         ready = threading.Event()
@@ -281,7 +306,9 @@ class PromptClient:
         def run():
             async def main():
                 try:
-                    nc = await nats.connect(self._nats_url, error_cb=on_error)
+                    nc = await nats.connect(
+                        clean_url, error_cb=on_error, token=nats_token
+                    )
                 except Exception as e:
                     failed.append(e)
                     ready.set()
@@ -319,10 +346,14 @@ class PromptClient:
         ready.wait()
         if failed:
             e = failed[0]
-            u = urlparse(self._nats_url)  # don't echo the token
+            u = urlparse(clean_url)  # don't echo the token
+            detail = str(e) or type(e).__name__
+            for secret in (nats_token, url_token):
+                if secret:
+                    detail = detail.replace(secret, "[redacted]")
             raise ConnectionError(
                 f"subscribe: cannot connect to NATS at {u.hostname}:{u.port or 4222}: "
-                f"{str(e) or type(e).__name__}"
+                f"{detail}"
             ) from e
         return t
 

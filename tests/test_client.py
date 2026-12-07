@@ -172,10 +172,127 @@ def test_diff_is_never_cached():
     assert c._stub.diff_calls == 2
 
 
-def test_subscribe_requires_nats_url():
+def test_subscribe_requires_nats_url(monkeypatch):
+    monkeypatch.delenv("PRIOMPT_NATS_URL", raising=False)
     c = make_client()
     with pytest.raises(ValueError):
         c.subscribe("priompt://x", lambda *_: None)
+
+
+# --- subscribe: PRIOMPT_NATS_URL and nats_token precedence ---------------
+
+
+def _install_recording_nats(monkeypatch):
+    import sys
+    import types
+
+    calls = []
+
+    class FakeNC:
+        async def subscribe(self, subject, cb):
+            return None
+
+    async def connect(url, **kw):
+        calls.append((url, kw))
+        return FakeNC()
+
+    monkeypatch.setitem(sys.modules, "nats", types.SimpleNamespace(connect=connect))
+    return calls
+
+
+def test_subscribe_reads_priompt_nats_url_and_defaults_to_api_token(monkeypatch):
+    monkeypatch.setenv("PRIOMPT_URL", "priompt://apifromurl@localhost:8443")
+    monkeypatch.setenv("PRIOMPT_NATS_URL", "nats://127.0.0.1:4222")
+    monkeypatch.delenv("PRIOMPT_TOKEN", raising=False)
+    calls = _install_recording_nats(monkeypatch)
+
+    c = PromptClient()
+    c.subscribe("priompt://acme/x", lambda *_: None)
+
+    assert len(calls) == 1
+    url, kw = calls[0]
+    assert url == "nats://127.0.0.1:4222"
+    assert kw["token"] == "apifromurl"
+
+
+def test_subscribe_nats_token_precedence_and_url_stripping(monkeypatch):
+    monkeypatch.delenv("PRIOMPT_URL", raising=False)
+    monkeypatch.delenv("PRIOMPT_TOKEN", raising=False)
+    monkeypatch.delenv("PRIOMPT_NATS_URL", raising=False)
+    calls = _install_recording_nats(monkeypatch)
+
+    # 1. Explicit nats_token= beats URL userinfo and API token; userinfo is stripped.
+    c1 = PromptClient(
+        host="localhost:8443",
+        token="apitok",
+        nats_url="nats://urltok@127.0.0.1:4222",
+        nats_token="explicit-nats",
+    )
+    c1.subscribe("priompt://acme/x", lambda *_: None)
+
+    # 2. Without nats_token=, URL userinfo beats API token; userinfo is stripped.
+    c2 = PromptClient(
+        host="localhost:8443",
+        token="apitok",
+        nats_url="nats://urltok@127.0.0.1:4222",
+    )
+    c2.subscribe("priompt://acme/x", lambda *_: None)
+
+    # 3. Without nats_token= or URL userinfo, falls back to the client's API token.
+    c3 = PromptClient(
+        host="localhost:8443",
+        token="apitok",
+        nats_url="nats://127.0.0.1:4222",
+    )
+    c3.subscribe("priompt://acme/x", lambda *_: None)
+
+    # 4. With no credentials anywhere, token=None is passed.
+    c4 = PromptClient(
+        host="localhost:8443",
+        nats_url="nats://127.0.0.1:4222",
+    )
+    c4.subscribe("priompt://acme/x", lambda *_: None)
+
+    assert [(u, kw["token"]) for u, kw in calls] == [
+        ("nats://127.0.0.1:4222", "explicit-nats"),
+        ("nats://127.0.0.1:4222", "urltok"),
+        ("nats://127.0.0.1:4222", "apitok"),
+        ("nats://127.0.0.1:4222", None),
+    ]
+
+
+def test_subscribe_explicit_nats_url_beats_env(monkeypatch):
+    monkeypatch.setenv("PRIOMPT_NATS_URL", "nats://env-broker:4222")
+    monkeypatch.delenv("PRIOMPT_TOKEN", raising=False)
+    calls = _install_recording_nats(monkeypatch)
+
+    c = PromptClient(host="localhost:8443", nats_url="nats://arg-broker:5222")
+    c.subscribe("priompt://acme/x", lambda *_: None)
+
+    assert calls[0][0] == "nats://arg-broker:5222"
+    assert calls[0][1]["token"] is None
+
+
+def test_subscribe_error_redacts_nats_token(monkeypatch):
+    import sys
+    import types
+
+    async def failing_connect(url, error_cb=None, **kw):
+        err = Exception(f"rejected token={kw.get('token')}")
+        if error_cb:
+            await error_cb(err)
+        raise err
+
+    monkeypatch.setitem(sys.modules, "nats", types.SimpleNamespace(connect=failing_connect))
+    c = PromptClient(
+        "localhost:1",
+        nats_url="nats://127.0.0.1:4222",
+        nats_token="super-secret-nats-token",
+    )
+    with pytest.raises(ConnectionError) as exc:
+        c.subscribe("priompt://x", lambda *_: None)
+    assert "super-secret-nats-token" not in str(exc.value)
+    assert "127.0.0.1:4222" in str(exc.value)
 
 
 # --- subscribe: the reload policy controls the cache ----------------------

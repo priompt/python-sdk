@@ -60,7 +60,8 @@ between local, self-hosted, and cloud is a one-variable change.
 ```python
 PromptClient(host=None, token=None, tls=False, ca_cert=None,
              client_cert=None, client_key=None,
-             cache_ttl=0, nats_url=None, url=None)
+             cache_ttl=0, cache_max_entries=1024,
+             nats_url=None, url=None, nats_token=None)
 ```
 
 | Parameter | What it does |
@@ -70,7 +71,8 @@ PromptClient(host=None, token=None, tls=False, ca_cert=None,
 | `token` | sent as `authorization: Bearer <token>`; defaults to `PRIOMPT_TOKEN`, then the url's token |
 | `tls` / `ca_cert` | use TLS, optionally pinning a CA certificate |
 | `cache_ttl` | local cache lifetime in seconds (`0` = off) — repeat `get`s within the TTL never touch the network |
-| `nats_url` | endpoint for `subscribe()` |
+| `nats_url` | endpoint for `subscribe()`; defaults to `PRIOMPT_NATS_URL` |
+| `nats_token` | broker credential for `subscribe()`; defaults to any token in `nats_url`, then the client's API `token` |
 
 ## Everything the client can do
 
@@ -130,7 +132,14 @@ through the prompt. Your app decides what to act on and what to hold:
 ```
 
 ```python
-client = PromptClient(host="…:8443", cache_ttl=30, nats_url="nats://…:4222")
+# Configure via PRIOMPT_URL + PRIOMPT_NATS_URL, or pass them directly.
+# The client automatically sends its org-scoped API token to the broker
+# (subscribe-only) unless you override it with nats_token=... or URL userinfo.
+client = PromptClient(
+    url="priompt://<api-token>@…:8443",
+    cache_ttl=30,
+    nats_url="nats://…:4222",
+)
 
 # Which verdicts this app acts on by itself. Everything else waits for a human —
 # including an empty verdict, which means the server could not classify the
